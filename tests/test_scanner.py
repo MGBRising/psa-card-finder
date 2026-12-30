@@ -240,5 +240,121 @@ class ScannerTests(unittest.TestCase):
         self.assertTrue(scanner.ebay_out)
 
 
+
+class FakeSold:
+    limit = 2
+    credits_left = None
+
+    def __init__(self, stats=None):
+        self.stats = stats if stats is not None else {"price": 80.0, "count": 12}
+        self.calls = 0
+
+    def cost(self):
+        return 4
+
+    def lookup(self, query, number, title, grade):
+        self.calls += 1
+        return self.stats
+
+
+class SoldPriceTests(unittest.TestCase):
+    def test_sold_price_beats_asking(self):
+        sold = FakeSold()
+        cache = {}
+        deals = Scanner({**CONFIG, "grades": ["10"]}, FakeEbay(), FakePsa(), cache, sold).run()
+        d = deals[0]
+        self.assertEqual(d["value_source"], "sold")
+        self.assertEqual(d["market"], 80.0)
+        self.assertEqual(d["asking"], 67.5)
+        self.assertAlmostEqual(d["discount"], 0.575, places=3)
+        # Cached: a second scan costs nothing
+        Scanner({**CONFIG, "grades": ["10"]}, FakeEbay(), FakePsa(), cache, sold).run()
+        self.assertEqual(sold.calls, 1)
+
+    def test_budget_respected(self):
+        sold = FakeSold()
+        cache = {"sold_usage": {"date": __import__("scanner.scan").scan.today(), "credits": 98}}
+        deals = Scanner({**CONFIG, "grades": ["10"]}, FakeEbay(), FakePsa(), cache, sold).run()
+        self.assertEqual(sold.calls, 0)
+        self.assertEqual(deals[0]["value_source"], "asking")
+
+    def test_too_few_sales_falls_back(self):
+        deals = Scanner({**CONFIG, "grades": ["10"]}, FakeEbay(), FakePsa(), {},
+                        FakeSold({"price": 500, "count": 1})).run()
+        self.assertEqual(deals[0]["value_source"], "asking")
+
+    def test_parse_and_match(self):
+        from scanner import sold
+        card = {"name": "Charmander", "cardNumber": "168/165",
+                "ebay": {"salesByGrade": {"psa10": {"count": 9, "medianPrice": 61.5,
+                                                    "smartMarketPrice": {"price": 60}}}}}
+        self.assertTrue(sold.matches(card, "168", "2023 Pokemon 151 Charmander #168 PSA 10"))
+        self.assertFalse(sold.matches(card, "4", "Charmander #4 PSA 10"))
+        self.assertFalse(sold.matches({**card, "name": "Charizard"}, "168", "Charmander #168 PSA 10"))
+        self.assertEqual(sold.grade_stats(card, "10"), {"price": 61.5, "count": 9})
+        self.assertIsNone(sold.grade_stats(card, "9"))
+
+    def test_sold_query_uses_item_specifics(self):
+        q = filters.sold_query("2002 Pokemon Expedition #109/165 Gastly PSA 9", {"card_name": "Gastly"})
+        self.assertEqual(q, "gastly 109")
+
+
+class RiskTests(unittest.TestCase):
+    def levels(self, flags):
+        return {f["text"]: f["level"] for f in flags}
+
+    def test_clean_listing(self):
+        d = {"feedback": "99.8", "feedback_score": 4000, "returns": True, "photos": 4, "cert": "1"}
+        self.assertEqual(filters.risk_flags(d, "Pikachu #25 PSA 10", 0.2), [])
+
+    def test_red_flags(self):
+        d = {"feedback": "93.0", "feedback_score": 12, "returns": False, "photos": 1, "cert": None,
+             "card_number": "4/102"}
+        f = self.levels(filters.risk_flags(d, "Charizard #11 PSA 10", 0.8))
+        self.assertEqual(f["New seller (12 ratings)"], "high")
+        self.assertEqual(f["Seller feedback 93%"], "high")
+        self.assertEqual(f["Price looks too good"], "high")
+        self.assertEqual(f["Card # in listing doesn't match title"], "high")
+        self.assertEqual(f["No returns"], "low")
+
+    def test_matching_number_ok(self):
+        d = {"card_number": "004/102", "cert": "1"}
+        self.assertEqual(filters.risk_flags(d, "Charizard 4/102 PSA 9", None), [])
+
+    def test_psa_approval_block_remembered(self):
+        from scanner.psa import PsaAuthError
+
+        class NeedsApproval:
+            def lookup(self, cert):
+                raise PsaAuthError('PSA returned 403: {"Message":"Access to this API is limited to approved customers."}')
+
+        cache = {}
+        Scanner({**CONFIG, "grades": ["10"]}, FakeEbay(), NeedsApproval(), cache).run()
+        self.assertGreater(cache["psa_blocked_until"], 0)
+        s2 = Scanner({**CONFIG, "grades": ["10"]}, FakeEbay(), NeedsApproval(), cache)
+        self.assertTrue(s2.psa_blocked)
+
+
+class AlertTests(unittest.TestCase):
+    DEAL = {"id": "a", "buying": "buy_now", "grade": "10", "total": 40.0, "market": 80.0,
+            "value_source": "sold", "discount": 0.5, "risks": [], "title": "Pikachu PSA 10",
+            "url": "https://ebay.com/itm/a", "card": None}
+
+    def test_sends_once(self):
+        from scanner.alerts import send_alerts
+        sent, cache = [], {}
+        self.assertEqual(send_alerts([self.DEAL], cache, "topic", {}, post=sent.append), 1)
+        self.assertEqual(send_alerts([self.DEAL], cache, "topic", {}, post=sent.append), 0)
+        self.assertEqual(sent[0]["topic"], "topic")
+        self.assertIn("50% under sold", sent[0]["title"])
+
+    def test_skips_risky_and_asking_only(self):
+        from scanner.alerts import worth_alerting
+        self.assertFalse(worth_alerting({**self.DEAL, "risks": [{"level": "high", "text": "x"}]}, {}))
+        self.assertFalse(worth_alerting({**self.DEAL, "value_source": "asking"}, {}))
+        self.assertFalse(worth_alerting({**self.DEAL, "buying": "auction"}, {}))
+        self.assertTrue(worth_alerting({**self.DEAL, "risks": [{"level": "low", "text": "No returns"}]}, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

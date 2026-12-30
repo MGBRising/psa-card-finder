@@ -14,6 +14,18 @@
   "psa_daily_cert_limit": 100,
   "min_comps": 3,
   "comps_per_card": 40,
+  "_sold_note": "Sold prices come from PokemonPriceTracker. Free plan = 100 credits a day; each new card costs sold_search_limit x 2 credits. Cards need min_sold recent sales to get a sold price.",
+  "sold_daily_credits": 100,
+  "sold_search_limit": 2,
+  "min_sold": 2,
+  "alerts": {
+    "_note": "Phone alerts for Buy It Now deals. Only sent when the deal is measured against real sold prices and has no red flags.",
+    "grades": ["10"],
+    "max_price": 150,
+    "min_discount": 0.3,
+    "need_sold_price": true,
+    "max_per_scan": 5
+  },
   "aspect_filters": {
     "Professional Grader": "Professional Sports Authenticator (PSA)",
     "Language": "English"
