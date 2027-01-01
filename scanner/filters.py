@@ -79,6 +79,12 @@ def item_details(item):
             details["grade"] = value
         elif "certification" in name and not details["cert"]:
             details["cert"] = value
+        elif name == "card number":
+            details["card_number"] = value
+        elif name == "card name":
+            details["card_name"] = value
+        elif name == "character" and not details.get("card_name"):
+            details["card_name"] = value
     if details["cert"]:
         digits = re.sub(r"\D", "", details["cert"])
         details["cert"] = digits or None
@@ -169,6 +175,16 @@ def comps_query(title, cert=None):
     return " ".join(words[:6])
 
 
+def sold_query(title, details, cert=None):
+    """Short search for the sold-price service: card name + number when we know them."""
+    name = (cert or {}).get("Subject") or details.get("card_name")
+    if name:
+        name = re.sub(r"[^a-z0-9 \-']", " ", _norm(name)).strip()
+        number = card_number(title, cert)
+        return " ".join(name.split()[:4] + ([number] if number and number not in name.split() else []))
+    return comps_query(title, cert)
+
+
 def ending_soon(end_iso, hours=24):
     """True if an auction ends within the next `hours`."""
     if not end_iso:
@@ -210,3 +226,34 @@ def listing_price(summary):
             cost = float(cost)
             shipping = cost if shipping is None else min(shipping, cost)
     return price, shipping
+
+
+def risk_flags(details, title, discount):
+    """Warning signs on a listing. Each is {"level": "high"|"low", "text": ...}.
+
+    High = worth skipping unless you check it carefully. Low = good to know.
+    """
+    flags = []
+    try:
+        pct = float(details.get("feedback"))
+    except (TypeError, ValueError):
+        pct = None
+    score = details.get("feedback_score")
+    if score is not None and score < 50:
+        flags.append({"level": "high", "text": f"New seller ({score} ratings)"})
+    if pct is not None and pct < 98:
+        flags.append({"level": "high" if pct < 95 else "low", "text": f"Seller feedback {pct:g}%"})
+    if discount is not None and discount >= 0.7:
+        flags.append({"level": "high", "text": "Price looks too good"})
+    listed = details.get("card_number")
+    if listed:
+        title_nums = card_numbers(title)
+        if title_nums and _norm_number(re.sub(r"[^a-z0-9/]", "", _norm(listed)).split("/")[0]) not in title_nums:
+            flags.append({"level": "high", "text": "Card # in listing doesn't match title"})
+    if details.get("returns") is False:
+        flags.append({"level": "low", "text": "No returns"})
+    if details.get("photos") is not None and details["photos"] < 2:
+        flags.append({"level": "low", "text": "Only 1 photo"})
+    if not details.get("cert"):
+        flags.append({"level": "low", "text": "No cert # listed"})
+    return flags

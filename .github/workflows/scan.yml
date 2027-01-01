@@ -32,6 +32,8 @@ jobs:
           EBAY_APP_ID: ${{ secrets.EBAY_APP_ID }}
           EBAY_CERT_ID: ${{ secrets.EBAY_CERT_ID }}
           PSA_TOKEN: ${{ secrets.PSA_TOKEN }}
+          PRICETRACKER_API_KEY: ${{ secrets.PRICETRACKER_API_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python -m scanner.scan
       - name: Save results
         run: |

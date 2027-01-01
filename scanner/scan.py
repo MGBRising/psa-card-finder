@@ -17,6 +17,8 @@ from . import filters
 from .hold import hold_score
 from .ebay import EbayClient, EbayLimitReached
 from .psa import PsaAuthError, PsaClient, PsaLimitReached
+from .sold import SoldAuthError, SoldClient, SoldLimitReached
+from .alerts import send_alerts
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config.json"
@@ -26,6 +28,8 @@ OUTPUT = ROOT / "site" / "deals.json"
 DAY = 86400
 ITEM_TTL = 3 * DAY
 COMPS_TTL = 1 * DAY
+SOLD_TTL = 7 * DAY
+PSA_RETRY_AFTER = 7 * DAY  # after PSA says "approved customers only", try again weekly
 
 
 def load_json(path, default):
@@ -45,16 +49,23 @@ def today():
 
 
 class Scanner:
-    def __init__(self, config, ebay, psa, cache):
+    def __init__(self, config, ebay, psa, cache, sold=None):
         self.cfg = config
         self.ebay = ebay
         self.psa = psa
+        self.sold = sold
         self.cache = cache
-        for key in ("items", "certs", "comps"):
+        for key in ("items", "certs", "comps", "sold"):
             cache.setdefault(key, {})
         usage = cache.setdefault("psa_usage", {})
         if usage.get("date") != today():
             usage.update({"date": today(), "calls": 0})
+        sold_usage = cache.setdefault("sold_usage", {})
+        if sold_usage.get("date") != today():
+            sold_usage.update({"date": today(), "credits": 0})
+        self.psa_blocked = time.time() < cache.get("psa_blocked_until", 0)
+        self.sold_out = False
+        self.sold_checked = 0
         self.rejected = Counter()
         self.seen = 0
         self.detail_lookups = 0
@@ -100,6 +111,9 @@ class Scanner:
         details = filters.item_details(item)
         details["seller"] = (item.get("seller") or {}).get("username")
         details["feedback"] = (item.get("seller") or {}).get("feedbackPercentage")
+        details["feedback_score"] = (item.get("seller") or {}).get("feedbackScore")
+        details["returns"] = (item.get("returnTerms") or {}).get("returnsAccepted")
+        details["photos"] = (1 if item.get("image") else 0) + len(item.get("additionalImages") or [])
         self.cache["items"][item_id] = {"at": time.time(), "details": details}
         return details
 
@@ -108,7 +122,7 @@ class Scanner:
         if cert_number in self.cache["certs"]:
             data = self.cache["certs"][cert_number]
             return data, "verified" if data else "missing"
-        if not self.psa or self.psa_out:
+        if not self.psa or self.psa_out or self.psa_blocked:
             return None, "unverified"
         usage = self.cache["psa_usage"]
         if usage["calls"] >= self.cfg["psa_daily_cert_limit"]:
@@ -124,6 +138,10 @@ class Scanner:
         except PsaAuthError as e:
             print(f"  PSA cert checks turned off for this scan: {e}")
             self.psa_out = True
+            if "approved" in str(e).lower():
+                # PSA now limits its API to approved customers; don't retry every scan.
+                self.cache["psa_blocked_until"] = time.time() + PSA_RETRY_AFTER
+                self.psa_blocked = True
             return None, "unverified"
         except Exception as e:  # PSA hiccup should not stop the whole scan
             print(f"  PSA lookup failed for {cert_number}: {e}")
@@ -224,12 +242,9 @@ class Scanner:
             query = filters.comps_query(s.get("title", ""), cert)
             number = filters.card_number(s.get("title", ""), cert)
             comps = [p for cid, p in self.market_for(query, grade, number) if cid != item_id]
-            market = filters.market_value(comps, self.cfg["min_comps"])
+            asking = filters.market_value(comps, self.cfg["min_comps"])
             total = round(price + (ship or 0), 2)
             is_auction = "AUCTION" in (s.get("buyingOptions") or [])
-            discount = round(1 - total / market, 3) if market else None
-            if is_auction and not filters.ending_soon(s.get("itemEndDate")):
-                discount = None  # an early bid says nothing about the final price
 
             hold, hold_why = hold_score(s.get("title", ""), grade, cert)
             deals.append({
@@ -256,19 +271,89 @@ class Scanner:
                 "hold_why": hold_why,
                 "population": (cert or {}).get("TotalPopulation"),
                 "pop_higher": (cert or {}).get("PopulationHigher"),
-                "market": market,
+                "asking": asking,
                 "comps": len(comps),
-                "discount": discount,
                 "seller": details.get("seller"),
                 "feedback": details.get("feedback"),
+                "_details": details,
+                "_query": filters.sold_query(s.get("title", ""), details, cert),
+                "_number": number,
+                "_early_auction": is_auction and not filters.ending_soon(s.get("itemEndDate")),
             })
+
+        self.add_sold_prices(deals)
+        for d in deals:
+            sold = d.get("sold")
+            d["market"], d["value_source"] = (sold, "sold") if sold else (d["asking"], "asking" if d["asking"] else None)
+            d["discount"] = round(1 - d["total"] / d["market"], 3) if d["market"] else None
+            if d.pop("_early_auction"):
+                d["discount"] = None  # an early bid says nothing about the final price
+            d["risks"] = filters.risk_flags(d.pop("_details"), d["title"], d["discount"])
+            d.pop("_query"), d.pop("_number")
 
         deals.sort(key=lambda d: (d["discount"] is None, -(d["discount"] or 0)))
         return deals
 
+    # ---- sold prices -------------------------------------------------
+    def add_sold_prices(self, deals):
+        """Attach recent PSA sold prices. Cached cards are free; new lookups go to
+        the most promising listings first, within the daily credit budget."""
+        def key(d):
+            return f"{d['grade']}|{d['_number']}|{d['_query'].lower()}"
+
+        todo = []
+        for d in deals:
+            if not d["_number"]:
+                continue
+            hit = self.cache["sold"].get(key(d))
+            if hit and time.time() - hit["at"] < SOLD_TTL:
+                self.apply_sold(d, hit["stats"])
+            else:
+                todo.append(d)
+        if not self.sold:
+            return
+        # Best-looking first: Buy It Now, biggest gap to asking prices, then cheapest.
+        todo.sort(key=lambda d: (d["buying"] != "buy_now",
+                                 -(1 - d["total"] / d["asking"]) if d["asking"] else 1, d["total"]))
+        usage = self.cache["sold_usage"]
+        budget = self.cfg.get("sold_daily_credits", 100)
+        done = {}
+        for d in todo:
+            k = key(d)
+            if k in done:
+                self.apply_sold(d, done[k])
+                continue
+            if self.sold_out or usage["credits"] + self.sold.cost() > budget:
+                break
+            if self.sold.credits_left is not None and self.sold.credits_left < self.sold.cost():
+                break
+            try:
+                stats = self.sold.lookup(d["_query"], d["_number"], d["title"], d["grade"])
+            except SoldLimitReached:
+                print("  Sold-price credits used up for today; more cards get sold prices tomorrow")
+                self.sold_out = True
+                break
+            except SoldAuthError as e:
+                print(f"  Sold prices turned off for this scan: {e}")
+                self.sold_out = True
+                break
+            except Exception as e:
+                print(f"  Sold-price lookup failed for {d['_query']}: {e}")
+                continue
+            usage["credits"] += self.sold.cost()
+            self.sold_checked += 1
+            self.cache["sold"][k] = {"at": time.time(), "stats": stats}
+            done[k] = stats
+            self.apply_sold(d, stats)
+
+    def apply_sold(self, d, stats):
+        if stats and stats.get("count", 0) >= self.cfg.get("min_sold", 2):
+            d["sold"] = stats["price"]
+            d["sold_count"] = stats["count"]
+
     def prune_cache(self):
         now = time.time()
-        for key, ttl in (("items", ITEM_TTL), ("comps", COMPS_TTL)):
+        for key, ttl in (("items", ITEM_TTL), ("comps", COMPS_TTL), ("sold", SOLD_TTL)):
             self.cache[key] = {k: v for k, v in self.cache[key].items() if now - v["at"] < ttl}
 
 
@@ -288,8 +373,12 @@ def main():
     ebay = EbayClient(app_id, cert_id, config.get("marketplace", "EBAY_US"),
                       buyer_zip=str(config.get("buyer_zip") or "").strip() or None)
     psa = PsaClient(psa_token) if psa_token else None
+    sold_key = os.environ.get("PRICETRACKER_API_KEY")
+    if not sold_key:
+        print("No PRICETRACKER_API_KEY set: deals are compared to asking prices only.")
+    sold = SoldClient(sold_key, config.get("sold_search_limit", 2)) if sold_key else None
 
-    scanner = Scanner(config, ebay, psa, cache)
+    scanner = Scanner(config, ebay, psa, cache, sold)
     print("Scanning eBay...")
     try:
         deals = scanner.run()
@@ -299,6 +388,11 @@ def main():
         save_json(CACHE, cache)
         return
     scanner.prune_cache()
+
+    alerts_sent = 0
+    topic = (os.environ.get("NTFY_TOPIC") or "").strip()
+    if topic:
+        alerts_sent = send_alerts(deals, cache, topic, config.get("alerts", {}))
 
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -311,6 +405,11 @@ def main():
             "rejected": dict(scanner.rejected.most_common()),
             "ebay_calls": ebay.calls,
             "psa_calls_today": cache["psa_usage"]["calls"],
+            "psa_available": bool(psa) and not scanner.psa_blocked,
+            "sold_prices": sum(1 for d in deals if d.get("value_source") == "sold"),
+            "sold_source": bool(sold),
+            "alerts_on": bool(topic),
+            "alerts_sent": alerts_sent,
         },
         "deals": deals,
     }
@@ -318,7 +417,8 @@ def main():
     save_json(CACHE, cache)
     print(f"Done: {scanner.seen} listings seen, {len(deals)} kept, "
           f"{sum(scanner.rejected.values())} filtered out, {ebay.calls} eBay calls, "
-          f"{scanner.psa_checked} certs checked with PSA.")
+          f"{scanner.psa_checked} certs checked with PSA, {scanner.sold_checked} sold-price lookups, "
+          f"{alerts_sent} phone alerts.")
 
 
 if __name__ == "__main__":

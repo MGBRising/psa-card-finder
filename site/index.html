@@ -12,6 +12,7 @@
     --muted: #6e6e78; --faint: #a0a0aa; --line: #e6e6eb;
     --accent: #d7263d; --accent-ink: #ffffff; --accent-soft: #fde8eb;
     --good: #12805c; --good-soft: #e3f5ee; --warn: #9a6200; --warn-soft: #fdf3dc;
+    --bad: #b42318; --bad-soft: #fdecea; --slate: #475467;
     --shadow: 0 1px 2px rgba(20,20,30,.04), 0 4px 16px rgba(20,20,30,.06);
   }
   @media (prefers-color-scheme: dark) {
@@ -20,6 +21,7 @@
       --muted: #a2a2ad; --faint: #6c6c76; --line: #2c2c33;
       --accent: #ff4d63; --accent-ink: #ffffff; --accent-soft: #3a1a20;
       --good: #4fd1a0; --good-soft: #13302a; --warn: #f2c063; --warn-soft: #33290f;
+      --bad: #ff8a80; --bad-soft: #3a1714; --slate: #5b6474;
       --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 16px rgba(0,0,0,.25);
     }
   }
@@ -85,6 +87,7 @@
   .badge { position: absolute; top: 10px; left: 10px; background: var(--good); color: #fff; font-weight: 800;
            font-size: 13px; padding: 4px 9px; border-radius: 8px; }
   .badge.neutral { background: rgba(20,20,26,.7); }
+  .badge.asking { background: var(--slate); }
   .grade { position: absolute; top: 10px; right: 10px; background: var(--accent); color: #fff; font-weight: 700;
            font-size: 12px; padding: 4px 8px; border-radius: 8px; }
   .body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
@@ -100,6 +103,17 @@
   .chip { font-size: 11.5px; font-weight: 600; padding: 3px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
   .chip.ok { background: var(--good-soft); color: var(--good); }
   .chip.warn { background: var(--warn-soft); color: var(--warn); }
+  .chip.bad { background: var(--bad-soft); color: var(--bad); }
+  .value { font-size: 12.5px; color: var(--muted); margin-top: -4px; }
+  .value b { color: var(--text); font-weight: 600; }
+  .value .src { font-size: 10.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+                padding: 1px 5px; border-radius: 4px; margin-left: 4px; vertical-align: 1px; }
+  .value .src.sold { background: var(--good-soft); color: var(--good); }
+  .value .src.asking { background: var(--surface-2); color: var(--muted); }
+  .notice { display: flex; gap: 10px; align-items: flex-start; background: var(--surface); border: 1px solid var(--line);
+            border-radius: 12px; padding: 10px 14px; font-size: 13px; color: var(--muted); margin-top: 14px; }
+  .notice b { color: var(--text); }
+  .notice:empty { display: none; }
   .actions { margin-top: auto; display: flex; gap: 8px; padding-top: 4px; }
   .btn { flex: 1; display: inline-flex; justify-content: center; align-items: center; height: 38px; border-radius: 10px;
          font-weight: 700; font-size: 14px; text-decoration: none; white-space: nowrap; }
@@ -156,7 +170,7 @@
     <label class="f"><span>Max price</span>
       <div class="money"><b>$</b><input type="number" id="maxPrice" min="1" step="5" inputmode="numeric"></div>
     </label>
-    <div class="f"><span>Below market</span>
+    <div class="f"><span>Below value</span>
       <div class="seg" data-key="minDiscount">
         <button data-v="0">Any</button><button data-v="10">10%+</button><button data-v="20">20%+</button><button data-v="35">35%+</button>
       </div>
@@ -183,9 +197,11 @@
     <details class="more" id="more">
       <summary>More filters ▾</summary>
       <div class="more-panel">
+        <label><input type="checkbox" id="hideRisky"> Hide listings with red flags</label>
+        <label><input type="checkbox" id="soldOnly"> Only cards with real sold prices</label>
         <label><input type="checkbox" id="showNoCert"> Show listings with no cert number</label>
-        <label><input type="checkbox" id="showUnverified"> Show certs PSA hasn't checked yet</label>
-        <label><input type="checkbox" id="showNoMarket"> Show cards with no market price</label>
+        <label id="unverifiedRow"><input type="checkbox" id="showUnverified"> Show certs PSA hasn't checked yet</label>
+        <label><input type="checkbox" id="showNoMarket"> Show cards with no price to compare</label>
         <div class="hint" id="scanCapHint"></div>
         <button id="reset">Reset all filters</button>
       </div>
@@ -197,6 +213,7 @@
   <div class="views"><div class="seg" data-key="view">
     <button data-v="deals">Deals</button><button data-v="watch" id="watchTab">★ Watching</button><button data-v="hidden" id="hiddenTab">Hidden</button>
   </div></div>
+  <div class="notice" id="notice"></div>
   <div class="meta" id="meta"></div>
   <div id="results"></div>
   <details class="report" id="report"></details>
@@ -204,7 +221,8 @@
 
 <script>
 const DEFAULTS = { maxPrice: 50, minDiscount: "20", grades: "10", buying: "all", sort: "discount", view: "deals",
-                   showNoMarket: false, showUnverified: true, showNoCert: true };
+                   showNoMarket: false, showUnverified: true, showNoCert: true, hideRisky: true, soldOnly: false };
+const CHECKS = ["hideRisky", "soldOnly", "showNoCert", "showUnverified", "showNoMarket"];
 const KEY = "psa-finder-settings-v2";
 let data = null;
 let s = load();
@@ -224,7 +242,7 @@ function saveLists() { try { localStorage.setItem(LISTS, JSON.stringify(lists));
 function syncForm() {
   $("maxPrice").value = s.maxPrice;
   $("sort").value = s.sort;
-  for (const k of ["showNoCert", "showUnverified", "showNoMarket"]) $(k).checked = s[k];
+  for (const k of CHECKS) $(k).checked = s[k];
   document.querySelectorAll(".seg").forEach(seg => {
     seg.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === String(s[seg.dataset.key]))));
   });
@@ -254,12 +272,22 @@ function titleCase(t) {
 function cardHtml(d, gone) {
   const watched = !!lists.watch[d.id], hidden = !!lists.hide[d.id];
   const pct = d.discount != null ? Math.round(d.discount * 100) : null;
+  const sold = d.value_source === "sold";
   const badge = pct == null ? "" : pct > 0
-    ? `<span class="badge">${pct}% under</span>` : `<span class="badge neutral">${Math.abs(pct)}% over</span>`;
-  const certLink = label => `<a class="chip ${d.psa_status === "verified" ? "ok" : "warn"}" href="https://www.psacard.com/cert/${esc(d.cert)}" target="_blank" rel="noopener">${label} ↗</a>`;
-  const cert = d.psa_status === "verified" ? certLink("✓ PSA cert checked")
-    : d.psa_status === "no_cert" ? `<span class="chip warn">No cert #, check photos</span>`
-    : certLink("Cert not checked yet");
+    ? `<span class="badge${sold ? "" : " asking"}">${pct}% under<span class="lg"> ${sold ? "sold" : "asking"}</span></span>`
+    : `<span class="badge neutral">${Math.abs(pct)}% over</span>`;
+  const psaOn = data?.stats?.psa_available !== false;
+  const certLink = (label, cls) => `<a class="chip ${cls}" href="https://www.psacard.com/cert/${esc(d.cert)}" target="_blank" rel="noopener" title="Open this cert on PSA's site">${label} ↗</a>`;
+  const cert = d.psa_status === "verified" ? certLink("✓ PSA cert checked", "ok")
+    : d.psa_status === "no_cert" ? ""
+    : psaOn ? certLink("Cert not checked yet", "warn") : certLink("Check cert", "");
+  const risks = d.risks || [];
+  const high = risks.filter(r => r.level === "high"), low = risks.filter(r => r.level !== "high");
+  const trust = high.length ? high.map(r => `<span class="chip bad">⚠ ${esc(r.text)}</span>`).join("")
+    : d.risks ? `<span class="chip ok">✓ No red flags</span>` : "";
+  const value = d.market
+    ? `<div class="value">${sold ? "Sells for" : "Others ask"} <b>${money(d.market)}</b>${sold && d.sold_count ? ` · ${d.sold_count} sales` : ""}<span class="src ${sold ? "sold" : "asking"}">${sold ? "Sold data" : "Asking"}</span></div>`
+    : `<div class="value">No price to compare yet</div>`;
   return `
   <article class="card${gone ? " gone" : ""}">
     <div class="shot">
@@ -270,13 +298,13 @@ function cardHtml(d, gone) {
       <div class="name" title="${esc(d.title)}">${esc(d.card ? titleCase(d.card) : d.title)}</div>
       <div class="prices">
         <span class="price">${money(d.total)}</span>
-        ${d.market ? `<span class="was">market <s>${money(d.market)}</s></span>` : `<span class="was">no market price yet</span>`}
-        ${d.buying === "auction" ? `<span class="was">current bid</span>` : ""}
+        <span class="was">${d.buying === "auction" ? "current bid, " : ""}${d.shipping == null ? "+ shipping" : d.shipping ? "incl. " + money(d.shipping) + " ship" : "free shipping"}</span>
       </div>
+      ${value}
       ${d.hold != null ? `<div class="hold" title="${esc((d.hold_why || []).join(", "))}"><b class="${d.hold >= 70 ? "hi" : d.hold >= 50 ? "mid" : ""}">Hold ${d.hold}</b><span>${esc((d.hold_why || []).map(r => r.replace(/ \([+-]\d+\)$/, "")).join(" · "))}</span></div>` : ""}
-      <div class="ship">${d.shipping == null ? "+ shipping (see listing)" : d.shipping ? "incl. " + money(d.shipping) + " shipping" : "free shipping"}</div>
       <div class="facts">
-        ${pct != null && pct >= 70 ? `<span class="chip warn">Looks too good, double-check</span>` : ""}
+        ${trust}
+        ${low.map(r => `<span class="chip">${esc(r.text)}</span>`).join("")}
         ${cert}
         ${gone ? `<span class="chip warn">No longer listed</span>` : ""}
         ${d.buying === "auction" ? `<span class="chip warn">Auction · ${d.bids ?? 0} bids · ${timeLeft(d.ends)}</span>` : ""}
@@ -303,7 +331,7 @@ function render() {
     $("meta").innerHTML = "";
     $("results").innerHTML = empty("⏳", "Waiting for the first scan",
       "Results will show up here after the scanner's first run with your eBay keys. It then refreshes every 6 hours.");
-    $("report").innerHTML = "";
+    $("report").innerHTML = ""; $("notice").innerHTML = "";
     return;
   }
   $("watchTab").textContent = `★ Watching (${Object.keys(lists.watch).length})`;
@@ -314,7 +342,7 @@ function render() {
     $("meta").innerHTML = `<h2>${items.length} watching</h2><span class="sub">Tap ☆ on any card to add it here</span>`;
     $("results").innerHTML = items.length ? `<div class="grid">${items.map(d => cardHtml(d, !live.has(d.id))).join("")}</div>`
       : empty("☆", "Nothing on your watchlist yet", "Tap the star on a card to keep an eye on it.");
-    $("report").innerHTML = "";
+    $("report").innerHTML = ""; $("notice").innerHTML = "";
     return;
   }
   if (s.view === "hidden") {
@@ -322,19 +350,23 @@ function render() {
     $("meta").innerHTML = `<h2>${items.length} hidden</h2><span class="sub">Tap ↺ to bring a card back</span>`;
     $("results").innerHTML = items.length ? `<div class="grid">${items.map(d => cardHtml(d)).join("")}</div>`
       : empty("✕", "No hidden cards", "Tap ✕ on a card you're not interested in and it won't show up again.");
-    $("report").innerHTML = "";
+    $("report").innerHTML = ""; $("notice").innerHTML = "";
     return;
   }
   const grades = s.grades.split(",");
+  const psaOn = data.stats?.psa_available !== false;
   const min = Number(s.minDiscount);
   const deals = data.deals.filter(d => !lists.hide[d.id] &&
     d.total <= s.maxPrice && grades.includes(d.grade) &&
     (s.buying === "all" || d.buying === s.buying) &&
-    (d.psa_status === "no_cert" ? s.showNoCert : (s.showUnverified || d.psa_status === "verified")) &&
+    (d.psa_status === "no_cert" ? s.showNoCert : (s.showUnverified || !psaOn || d.psa_status === "verified")) &&
+    (!s.hideRisky || !(d.risks || []).some(r => r.level === "high")) &&
+    (!s.soldOnly || d.value_source === "sold") &&
     (d.discount == null ? (s.showNoMarket || (d.buying === "auction" && d.market && min === 0))
                         : d.discount * 100 >= min)
   ).sort({
-    discount: (a, b) => (b.discount ?? -9) - (a.discount ?? -9),
+    // Deals measured against real sold prices come first: they're the ones to trust.
+    discount: (a, b) => (b.value_source === "sold") - (a.value_source === "sold") || (b.discount ?? -9) - (a.discount ?? -9),
     price: (a, b) => a.total - b.total,
     ending: (a, b) => (a.ends ? new Date(a.ends) : Infinity) - (b.ends ? new Date(b.ends) : Infinity),
     pop: (a, b) => (a.population ?? 1e9) - (b.population ?? 1e9),
@@ -342,9 +374,15 @@ function render() {
   }[s.sort]);
 
   const st = data.stats || {};
+  const soldN = st.sold_prices ?? 0;
+  $("notice").innerHTML = !st.sold_source
+    ? `<span>ℹ️</span><span><b>Deals are compared to asking prices.</b> Add a free sold-price key to compare against what PSA cards actually sold for. Steps are in the README.</span>`
+    : soldN < data.deals.length
+    ? `<span>📈</span><span><b>${soldN.toLocaleString()} cards</b> are compared to real sold prices so far. More are added daily. The rest are marked “Asking” and compared to other listings.</span>`
+    : "";
   const junk = Object.values(st.rejected || {}).reduce((a, b) => a + b, 0);
   $("meta").innerHTML = `<h2>${deals.length} ${deals.length === 1 ? "deal" : "deals"}</h2>
-    <span class="sub">${(st.listings_seen ?? 0).toLocaleString()} listings scanned · ${junk.toLocaleString()} junk listings removed</span>`;
+    <span class="sub">${(st.listings_seen ?? 0).toLocaleString()} listings scanned · ${junk.toLocaleString()} junk removed${st.alerts_on ? " · 🔔 Phone alerts on" : ""}</span>`;
   $("results").innerHTML = deals.length ? `<div class="grid">${deals.map(d => cardHtml(d)).join("")}</div>`
     : empty("🔍", "Nothing matches right now", "Try a higher max price, a smaller discount, or include PSA 9.");
 
@@ -360,7 +398,7 @@ function bind() {
   }));
   $("maxPrice").addEventListener("input", e => { s.maxPrice = Number(e.target.value) || DEFAULTS.maxPrice; save(); renderLater(); });
   $("sort").addEventListener("change", e => { s.sort = e.target.value; render(); });
-  for (const k of ["showNoCert", "showUnverified", "showNoMarket"]) $(k).addEventListener("change", e => { s[k] = e.target.checked; render(); });
+  for (const k of CHECKS) $(k).addEventListener("change", e => { s[k] = e.target.checked; render(); });
   $("reset").addEventListener("click", () => { s = { ...DEFAULTS }; render(); });
   document.addEventListener("click", e => { if (!$("more").contains(e.target)) $("more").open = false; });
   $("results").addEventListener("click", e => {
@@ -391,6 +429,7 @@ async function init() {
   } else {
     $("updated").textContent = "Waiting for first scan";
   }
+  $("unverifiedRow").hidden = data.stats?.psa_available === false;
   $("scanCapHint").textContent = `The scanner collects cards up to $${data.scan_max_price}. Ask Claude to raise it.`;
   render();
 }
